@@ -1,0 +1,31 @@
+# Upstream engine checkout & builds (cloned/built locally)
+ps2-native-recomp/
+
+# Extracted disc contents, imported PSP tables, and compiled binary packs
+work/
+
+# User-installed modular translation packs
+packs/*
+!packs/README.md
+
+# Local launcher configuration, saves, and logs
+launcher_config.json
+saves/
+logs/
+
+# Disc images, memory cards, compiled binaries, and generated tables
+*.iso
+*.bin
+*.cue
+*.chd
+*.ps2
+*.tsv
+*.orig
+*.desktop
+*.lnk
+
+# Python cache / virtual environment
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
