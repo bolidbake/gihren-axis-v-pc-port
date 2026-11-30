@@ -55,3 +55,11 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **wgpu-native**: MIT OR Apache-2.0 License (`https://github.com/gfx-rs/wgpu-native`)
 - **Pillow (PIL)**: Historical Permission Notice and Disclaimer (`https://python-pillow.org/`)
 - **Roboto Condensed** *(bundled at `assets/Roboto-Condensed.ttf`)*: Copyright 2011 Google Inc., Apache License 2.0
+
+---
+
+## Community Translation Credits
+
+- **Gihren's Greed: Menace of Axis V PSP English Patch** — **GihrensTranslator** (`https://pastebin.com/u/GihrensTranslator`)
+  - Contributors: Copy X, Negi Springfield, Jason De Athenrye, D.Y, Hiya, Z.M, C.R, Jo.Hi, S.R, D.E, Ja.Ha (and Zodberg)
+- **Menace of Axis V Community Dialogue Translation** (Google Doc & *Translating Gihren's Greed lines* Google Sheet contributors)

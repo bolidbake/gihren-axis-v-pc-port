@@ -78,6 +78,13 @@ python3 launcher.py --cli status
 
 ---
 
+## Credits & Acknowledgments
+
+- **Gihren's Greed: Menace of Axis V PSP English Patch:** Created by **GihrensTranslator** (`https://pastebin.com/u/GihrensTranslator`) and contributors (**Copy X, Negi Springfield, Jason De Athenrye, D.Y, Hiya, Z.M, C.R, Jo.Hi, S.R, D.E, Ja.Ha**, plus **Zodberg**). The Unit, Weapon, Pilot, and Location name importer (`tools/psp_patch_import.py`) and optional external translation packs build directly on their years of translation work, alongside the community *Menace of Axis V* dialogue translation Google Doc/Sheet contributors.
+- **Recompiler & Runtime Engine:** [`ps2-native-recomp`](https://github.com/exoteric33/ps2-native-recomp) by **exoteric33**, built upon **ps2-web-recomp** by **Samir Nuri**.
+
+---
+
 ## License & Attribution
 
-Licensed under the **MIT License** ([LICENSE](LICENSE)). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream `ps2-native-recomp`, *Play!* MPEG VLC (BSD 2-Clause), SDL2, and `wgpu-native` notices.
+Licensed under the **MIT License** ([LICENSE](LICENSE)). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream `ps2-native-recomp`, *Play!* MPEG VLC (BSD 2-Clause), SDL2, `wgpu-native`, and translation patch attribution notices.
