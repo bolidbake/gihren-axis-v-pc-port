@@ -6,7 +6,7 @@ powered by [`ps2-native-recomp`](https://github.com/exoteric33/ps2-native-recomp
 
 ## Features
 
-- **Clean & Legal Distribution:** Ships **zero** copyrighted Sony/Bandai disc files, binaries, generated C++, or third-party translation patches.
+- **Clean & Legal Distribution:** Ships **zero** copyrighted Sony/Bandai disc files, binaries, generated C++, or third-party translation patches. The launcher performs **zero** automatic or background networking on startup — downloads only happen when you explicitly click **Clone Engine** / **Download EN Pack** (or run their `--cli` commands), strictly over HTTPS to allowlisted GitHub hosts with redirect host allowlisting, SHA-256 digest verification (when provided by GitHub Releases), download/decompression size limits, and strict archive validation (path traversal, symlink, and executable-file rejection).
 - **Play Vanilla Japanese or Modular Packs:** Plays the original Japanese PS2 release out of the box, or compiles and loads user-installed modular translation packs dynamically at runtime via `GIHREN_PACK_DIR` (with zero binary recompilation when switching packs).
 - **Author & Customize Packs (No AI Needed):** See [packs/README.md](packs/README.md) and `tools/pack_tools.py` (`inspect`, `validate`, `preview`) to edit an existing pack, dump Japanese sprites to PNGs with JSON skeletons, check CP932/hash constraints, and preview edits offline.
 - **Optional PSP English Patch Text Importer:** If you separately own/download a PSP *Menace of Axis V* English translation patch, the launcher can import Unit, Weapon, Pilot, and Location names (`EBOOT.BIN` + `ULJS00178.ini`) locally against your own PS2 disc image with strict PS2 per-slot bounds checking.
@@ -34,7 +34,7 @@ powered by [`ps2-native-recomp`](https://github.com/exoteric33/ps2-native-recomp
 2. Select your PS2 disc image (`.iso` / `.chd` / `.bin`). The verifier checks for `SLPS_259.14` (`VER = 1.02`).
 3. Click **Clone Engine** if `ps2-native-recomp` isn't already downloaded.
 4. Set up English translation *(leave Translation Pack as `None (Vanilla Japanese)` to play in original Japanese)*:
-   - Download a modular translation pack zip separately and click **Install Pack (.zip)...**
+   - Click **Download EN Pack** to fetch the latest official English pack directly from GitHub Releases, or download a modular translation pack zip separately and click **Install Pack (.zip)...**.
    - Leave **Use Bundled Font (Roboto Condensed)** checked to use `assets/Roboto-Condensed.ttf`, or uncheck it to use your system font.
 5. Click **Build Port**, then click **Play**!
 
@@ -46,8 +46,9 @@ powered by [`ps2-native-recomp`](https://github.com/exoteric33/ps2-native-recomp
 # 1. Clone upstream ps2-native-recomp (pinned 998cbc1) and install runtime overlay
 python3 launcher.py --cli setup-recomp
 
-# 2. Install the modular English pack (skip steps 2-3 to play in Japanese)
-python3 launcher.py --cli install-pack "/path/to/gihren-en-pack-v2.1.zip"
+# 2. Download the latest official English pack (or install a local .zip with install-pack; skip steps 2-3 for Japanese)
+python3 launcher.py --cli download-en-pack
+# python3 launcher.py --cli install-pack "/path/to/gihren-en-pack-v2.1.zip"
 
 # 3. Build the native executable & compile the active pack
 #    (add --psp-patch "/path/to/PSP_English_Patch" beforehand via compile-pack if desired)

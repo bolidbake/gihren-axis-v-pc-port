@@ -10,16 +10,22 @@ and launching ps2run cleanly on Linux and Windows.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
+import io
 import json
 import os
 import platform
 import queue
 import re
 import shutil
+import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -37,6 +43,27 @@ CONFIG_PATH = os.path.join(PORT_ROOT, "launcher_config.json")
 UPSTREAM_URL = "https://github.com/exoteric33/ps2-native-recomp.git"
 UPSTREAM_COMMIT = "998cbc1"
 PSP_ONLY_PACK_ID = "__psp_only__"
+
+OFFICIAL_PACK_REPO = "bolidbake/gihren-axis-v-pc-port"
+OFFICIAL_PACK_RELEASE_API = f"https://api.github.com/repos/{OFFICIAL_PACK_REPO}/releases/latest"
+OFFICIAL_PACK_DOWNLOAD_PREFIX = f"https://github.com/{OFFICIAL_PACK_REPO}/releases/download/"
+OFFICIAL_PACK_ASSET_RE = re.compile(r"^gihren-en-pack-v[0-9A-Za-z._-]+\.zip$")
+ALLOWED_GITHUB_DOWNLOAD_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+MAX_API_JSON_BYTES = 1 * 1024 * 1024
+MAX_PACK_ZIP_BYTES = 16 * 1024 * 1024
+MAX_PACK_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+MAX_PACK_FILE_COUNT = 512
+MAX_RECOMP_ARCHIVE_BYTES = 128 * 1024 * 1024
+NETWORK_TIMEOUT_SECS = 20
+ALLOWED_PACK_FILENAMES = frozenset({"pack.json", "readme.md", "credits.md", "license", "license.txt"})
+ALLOWED_PACK_EXTENSIONS = frozenset({".json", ".tsv", ".txt", ".md", ".ttf", ".otf", ".png"})
 
 
 def compiled_dir_for_pack(pack_id: str) -> str:
@@ -229,7 +256,156 @@ def list_installed_packs() -> list[dict]:
     return packs
 
 
+def _validate_https_url(url: str, allowed_hosts: frozenset[str], required_prefix: str | None = None) -> str:
+    if not isinstance(url, str) or not url:
+        raise RuntimeError("Empty URL refused")
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        raise RuntimeError(f"Invalid control/whitespace characters in URL: {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid URL port in {url!r}: {exc}") from exc
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https":
+        raise RuntimeError(f"Non-HTTPS URL refused: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise RuntimeError(f"Credentials in URL refused: {url!r}")
+    if port not in (None, 443):
+        raise RuntimeError(f"Non-standard HTTPS port refused: {url!r}")
+    if not host or host not in allowed_hosts:
+        raise RuntimeError(f"URL host not in allowlist ({host!r}): {url!r}")
+    if required_prefix is not None and not url.startswith(required_prefix):
+        raise RuntimeError(f"URL does not match required prefix {required_prefix!r}: {url!r}")
+    return url
+
+
+class _StrictHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+    max_repeats = 2
+
+    def __init__(self, allowed_redirect_hosts: frozenset[str]) -> None:
+        super().__init__()
+        self.allowed_redirect_hosts = allowed_redirect_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_https_url(resolved, self.allowed_redirect_hosts)
+        if sum(getattr(req, "redirect_dict", {}).values()) >= self.max_redirections:
+            raise urllib.error.HTTPError(resolved, code, "Too many HTTPS redirects", headers, fp)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is None:
+            return None
+        old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+        new_host = (urllib.parse.urlsplit(resolved).hostname or "").lower()
+        if old_host != new_host:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() in ("authorization", "cookie"):
+                        del hdr_map[key]
+        return new_req
+
+
+def _build_safe_https_opener(allowed_redirect_hosts: frozenset[str]) -> urllib.request.OpenerDirector:
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    opener.add_handler(_StrictHTTPSRedirectHandler(allowed_redirect_hosts))
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    return opener
+
+
+def _https_stream_to_writer(
+    url: str,
+    writer,
+    allowed_initial_hosts: frozenset[str],
+    allowed_redirect_hosts: frozenset[str],
+    max_bytes: int,
+    required_prefix: str | None = None,
+    accept: str = "application/octet-stream",
+) -> tuple[int, str]:
+    _validate_https_url(url, allowed_initial_hosts, required_prefix=required_prefix)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "gihren-pc-port-launcher",
+            "Accept": accept,
+        },
+    )
+    opener = _build_safe_https_opener(allowed_redirect_hosts)
+    with opener.open(req, timeout=NETWORK_TIMEOUT_SECS) as resp:
+        _validate_https_url(resp.geturl(), allowed_initial_hosts | allowed_redirect_hosts)
+        cl_raw = resp.headers.get("Content-Length") if resp.headers else None
+        if cl_raw is not None:
+            try:
+                cl = int(cl_raw)
+            except ValueError as exc:
+                raise RuntimeError(f"Invalid Content-Length header: {cl_raw!r}") from exc
+            if cl < 0 or cl > max_bytes:
+                raise RuntimeError(f"Download size {cl} exceeds limit ({max_bytes} bytes)")
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError(f"Download exceeds size limit ({max_bytes} bytes)")
+            hasher.update(chunk)
+            writer.write(chunk)
+    return total, hasher.hexdigest()
+
+
+def _https_download_bytes(
+    url: str,
+    allowed_initial_hosts: frozenset[str],
+    allowed_redirect_hosts: frozenset[str],
+    max_bytes: int,
+    required_prefix: str | None = None,
+    accept: str = "application/octet-stream",
+) -> bytes:
+    buf = io.BytesIO()
+    _https_stream_to_writer(
+        url,
+        buf,
+        allowed_initial_hosts=allowed_initial_hosts,
+        allowed_redirect_hosts=allowed_redirect_hosts,
+        max_bytes=max_bytes,
+        required_prefix=required_prefix,
+        accept=accept,
+    )
+    return buf.getvalue()
+
+
+def _https_download_to_file(
+    url: str,
+    dst_path: str,
+    allowed_initial_hosts: frozenset[str],
+    allowed_redirect_hosts: frozenset[str],
+    max_bytes: int,
+    required_prefix: str | None = None,
+    log=None,
+) -> tuple[int, str]:
+    if log:
+        log(f"[net] GET {url}")
+    with open(dst_path, "wb") as fout:
+        return _https_stream_to_writer(
+            url,
+            fout,
+            allowed_initial_hosts=allowed_initial_hosts,
+            allowed_redirect_hosts=allowed_redirect_hosts,
+            max_bytes=max_bytes,
+            required_prefix=required_prefix,
+            accept="application/octet-stream",
+        )
+
+
 def _safe_zip_target(dst_root: str, member_name: str) -> str:
+    if "\x00" in member_name or "\\" in member_name:
+        raise RuntimeError(f"Unsafe zip member path refused: {member_name!r}")
+    if member_name.startswith("/") or ".." in member_name.split("/"):
+        raise RuntimeError(f"Path traversal refused: {member_name!r}")
     rel = os.path.normpath(member_name)
     if os.path.isabs(rel) or rel.startswith("..") or ":" in rel.split(os.sep)[0]:
         raise RuntimeError(f"Unsafe zip member path refused: {member_name!r}")
@@ -238,6 +414,37 @@ def _safe_zip_target(dst_root: str, member_name: str) -> str:
     if os.path.commonpath([base, out]) != base:
         raise RuntimeError(f"Path traversal refused: {member_name!r}")
     return out
+
+
+def _check_zip_member_regular(info: zipfile.ZipInfo) -> None:
+    mode = (info.external_attr >> 16) & 0o170000
+    if mode != 0 and not stat.S_ISREG(mode):
+        raise RuntimeError(f"Non-regular archive member refused (mode={oct(mode)}): {info.filename!r}")
+
+
+def _check_pack_filename_allowed(rel: str) -> None:
+    norm_rel = rel.replace("\\", "/")
+    base = os.path.basename(norm_rel).lower()
+    ext = os.path.splitext(base)[1].lower()
+    if base not in ALLOWED_PACK_FILENAMES and ext not in ALLOWED_PACK_EXTENSIONS:
+        raise RuntimeError(f"Disallowed file type in translation pack: {rel!r}")
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, member_name: str, max_bytes: int) -> bytes:
+    info = zf.getinfo(member_name)
+    _check_zip_member_regular(info)
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as zsrc:
+        while True:
+            chunk = zsrc.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError(f"Archive entry {member_name!r} exceeds limit ({max_bytes} bytes)")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def install_pack(source_path: str) -> dict:
@@ -253,7 +460,7 @@ def install_pack(source_path: str) -> dict:
         with open(mpath, "r", encoding="utf-8") as f:
             manifest = json.load(f)
         pack_id = str(manifest.get("id", "")).strip()
-        if not re.match(r"^[A-Za-z0-9._-]+$", pack_id):
+        if not re.match(r"^[A-Za-z0-9._-]+$", pack_id) or pack_id in (".", "..", PSP_ONLY_PACK_ID):
             raise RuntimeError(f"Invalid pack id in pack.json: {pack_id!r}")
         dst = os.path.join(PACKS_DIR, pack_id)
         if os.path.exists(dst):
@@ -271,33 +478,131 @@ def install_pack(source_path: str) -> dict:
             prefix = os.path.dirname(pack_json_member)
             if prefix and not prefix.endswith("/"):
                 prefix += "/"
-            manifest = json.loads(zf.read(pack_json_member).decode("utf-8"))
+            manifest = json.loads(_read_zip_member_bounded(zf, pack_json_member, MAX_API_JSON_BYTES).decode("utf-8"))
             pack_id = str(manifest.get("id", "")).strip()
-            if not re.match(r"^[A-Za-z0-9._-]+$", pack_id):
+            if not re.match(r"^[A-Za-z0-9._-]+$", pack_id) or pack_id in (".", "..", PSP_ONLY_PACK_ID):
                 raise RuntimeError(f"Invalid pack id in pack.json: {pack_id!r}")
             dst = os.path.join(PACKS_DIR, pack_id)
-            if os.path.exists(dst):
-                shutil.rmtree(dst)
-            os.makedirs(dst, exist_ok=True)
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                fname = info.filename
-                if prefix:
-                    if not fname.startswith(prefix):
+            staging = tempfile.mkdtemp(prefix=f".staging_{pack_id}_", dir=PACKS_DIR)
+            try:
+                file_count = 0
+                total_uncompressed = 0
+                for info in zf.infolist():
+                    if info.is_dir():
                         continue
-                    rel = fname[len(prefix) :]
-                else:
-                    rel = fname
-                if not rel:
-                    continue
-                target = _safe_zip_target(dst, rel)
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                with zf.open(info, "r") as zsrc, open(target, "wb") as fout:
-                    shutil.copyfileobj(zsrc, fout)
-            return manifest
+                    _check_zip_member_regular(info)
+                    fname = info.filename
+                    if prefix:
+                        if not fname.startswith(prefix):
+                            continue
+                        rel = fname[len(prefix) :]
+                    else:
+                        rel = fname
+                    if not rel:
+                        continue
+                    file_count += 1
+                    if file_count > MAX_PACK_FILE_COUNT:
+                        raise RuntimeError(f"Pack archive exceeds maximum file count ({MAX_PACK_FILE_COUNT})")
+                    _check_pack_filename_allowed(rel)
+                    target = _safe_zip_target(staging, rel)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with zf.open(info, "r") as zsrc, open(target, "wb") as fout:
+                        while True:
+                            chunk = zsrc.read(65536)
+                            if not chunk:
+                                break
+                            total_uncompressed += len(chunk)
+                            if total_uncompressed > MAX_PACK_UNCOMPRESSED_BYTES:
+                                raise RuntimeError(
+                                    f"Pack archive exceeds uncompressed size limit ({MAX_PACK_UNCOMPRESSED_BYTES} bytes)"
+                                )
+                            fout.write(chunk)
+                backup = None
+                if os.path.exists(dst):
+                    backup = tempfile.mkdtemp(prefix=f".backup_{pack_id}_", dir=PACKS_DIR)
+                    os.rmdir(backup)
+                    os.replace(dst, backup)
+                try:
+                    os.replace(staging, dst)
+                except Exception:
+                    if backup and os.path.exists(backup) and not os.path.exists(dst):
+                        os.replace(backup, dst)
+                    raise
+                if backup and os.path.exists(backup):
+                    shutil.rmtree(backup, ignore_errors=True)
+                return manifest
+            finally:
+                if os.path.exists(staging):
+                    shutil.rmtree(staging, ignore_errors=True)
 
     raise RuntimeError(f"Unsupported pack source (expected folder or .zip): {src}")
+
+
+def download_official_en_pack(log=print) -> dict:
+    """Fetch and verify the latest official EN translation pack from GitHub Releases."""
+    log(f"[pack-dl] Checking latest official release ({OFFICIAL_PACK_REPO})...")
+    api_raw = _https_download_bytes(
+        OFFICIAL_PACK_RELEASE_API,
+        allowed_initial_hosts=frozenset({"api.github.com"}),
+        allowed_redirect_hosts=frozenset({"api.github.com"}),
+        max_bytes=MAX_API_JSON_BYTES,
+        required_prefix=OFFICIAL_PACK_RELEASE_API,
+        accept="application/vnd.github+json",
+    )
+    release = json.loads(api_raw.decode("utf-8"))
+    if not isinstance(release, dict):
+        raise RuntimeError("Invalid release metadata JSON from GitHub API")
+    tag_name = str(release.get("tag_name", "")).strip() or "unknown"
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise RuntimeError("GitHub release metadata missing assets list")
+
+    chosen = None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name", ""))
+        if OFFICIAL_PACK_ASSET_RE.match(name):
+            chosen = asset
+            break
+    if chosen is None:
+        raise RuntimeError(f"No matching official English pack asset found in release {tag_name}")
+
+    asset_name = str(chosen.get("name", ""))
+    dl_url = str(chosen.get("browser_download_url", ""))
+    _validate_https_url(dl_url, frozenset({"github.com"}), required_prefix=OFFICIAL_PACK_DOWNLOAD_PREFIX)
+
+    os.makedirs(WORK_DIR, exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix="dl_en_pack_", suffix=".zip", dir=WORK_DIR, delete=False) as tf:
+        tmp_zip = tf.name
+    try:
+        size_bytes, actual_sha256 = _https_download_to_file(
+            dl_url,
+            tmp_zip,
+            allowed_initial_hosts=frozenset({"github.com"}),
+            allowed_redirect_hosts=ALLOWED_GITHUB_DOWNLOAD_HOSTS,
+            max_bytes=MAX_PACK_ZIP_BYTES,
+            required_prefix=OFFICIAL_PACK_DOWNLOAD_PREFIX,
+            log=log,
+        )
+        digest = chosen.get("digest")
+        if isinstance(digest, str) and digest.startswith("sha256:"):
+            expected_hex = digest.split(":", 1)[1].strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_hex):
+                raise RuntimeError(f"Malformed SHA-256 digest in release metadata: {digest!r}")
+            if not hmac.compare_digest(actual_sha256, expected_hex):
+                raise RuntimeError(
+                    f"Downloaded pack SHA-256 mismatch: expected {expected_hex}, got {actual_sha256}"
+                )
+        manifest = install_pack(tmp_zip)
+        log(
+            f"[pack-dl] release={tag_name} asset={asset_name} size={size_bytes} "
+            f"sha256={actual_sha256} -> installed id={manifest['id']} v={manifest.get('version', '')}"
+        )
+        return manifest
+    finally:
+        if os.path.exists(tmp_zip):
+            os.remove(tmp_zip)
 
 
 def run_logged(cmd: list[str], cwd: str | None = None, env: dict | None = None, log=print) -> int:
@@ -325,7 +630,15 @@ def _download_recomp_archive(recomp_dir: str, url: str, commit: str, log=print) 
     with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
         tmp_zip = tf.name
     try:
-        urllib.request.urlretrieve(archive_url, tmp_zip)
+        _https_download_to_file(
+            archive_url,
+            tmp_zip,
+            allowed_initial_hosts=frozenset({"github.com"}),
+            allowed_redirect_hosts=ALLOWED_GITHUB_DOWNLOAD_HOSTS,
+            max_bytes=MAX_RECOMP_ARCHIVE_BYTES,
+            required_prefix="https://github.com/",
+            log=log,
+        )
         with zipfile.ZipFile(tmp_zip, "r") as zf:
             members = [i for i in zf.infolist() if not i.is_dir()]
             if not members:
@@ -333,6 +646,7 @@ def _download_recomp_archive(recomp_dir: str, url: str, commit: str, log=print) 
             first_parts = members[0].filename.split("/", 1)
             prefix = (first_parts[0] + "/") if len(first_parts) == 2 else ""
             for info in members:
+                _check_zip_member_regular(info)
                 rel = info.filename[len(prefix) :] if (prefix and info.filename.startswith(prefix)) else info.filename
                 if not rel:
                     continue
@@ -670,6 +984,8 @@ def run_cli(argv: list[str]) -> int:
     p_inst = sub.add_parser("install-pack", help="Install a modular pack (.zip or folder)")
     p_inst.add_argument("source")
 
+    sub.add_parser("download-en-pack", help="Download and install the latest official EN translation pack")
+
     p_ext = sub.add_parser("extract-disc", help="Verify and extract SLPS_259.14 + MKDs into work/disc_files")
     p_ext.add_argument("--iso", default=None)
 
@@ -714,6 +1030,13 @@ def run_cli(argv: list[str]) -> int:
         if not cfg.get("active_pack"):
             cfg["active_pack"] = manifest["id"]
             save_config(cfg)
+        print(f"[pack] installed '{manifest.get('name')}' (id={manifest['id']}, v={manifest.get('version', '')})")
+        return 0
+
+    if args.cmd == "download-en-pack":
+        manifest = download_official_en_pack()
+        cfg["active_pack"] = manifest["id"]
+        save_config(cfg)
         print(f"[pack] installed '{manifest.get('name')}' (id={manifest['id']}, v={manifest.get('version', '')})")
         return 0
 
@@ -1035,7 +1358,17 @@ def launch_gui() -> int:
         except Exception as exc:
             messagebox.showerror("Install Pack Failed", str(exc))
 
+    def do_download_en_pack():
+        manifest = download_official_en_pack(log=ui_log)
+        cfg["active_pack"] = manifest["id"]
+        save_config(cfg)
+
     ttk.Button(pack_frame, text="Install Pack (.zip)...", command=browse_install_pack).grid(row=0, column=1, padx=(6, 0))
+    ttk.Button(
+        pack_frame,
+        text="Download EN Pack",
+        command=lambda: run_bg("Download Official EN Pack", do_download_en_pack),
+    ).grid(row=0, column=2, padx=(6, 0))
 
     # Row 4: Display options
     ttk.Label(card, text="Display & Title:").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
