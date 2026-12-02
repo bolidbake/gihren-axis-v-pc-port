@@ -67,6 +67,24 @@ python3 launcher.py --cli status
 
 ---
 
+## In-Game Overlay Hotkeys & Controls
+
+`ps2-native-recomp` includes a built-in Quick Menu overlay and reserved hotkeys during gameplay:
+
+| Key / Input | Action |
+|---|---|
+| **`F1`** *(or controller `Guide` / `Select + Start`)* | Open / close the **Quick Menu** (Resume, Save, Load, Look, Scale, Sharp 2D, Fullscreen, Keys card, Change keys, Quit) |
+| **`F2`** | Cycle visual **Look** filter (`Crisp`, `Soft`, `Sharp`, and `+ smooth edges` variants) |
+| **`F5`** | Quick save state |
+| **`F8`** | Quick load newest save state |
+| **`F9`** | Write a diagnostic problem report |
+| **`F11`** | Toggle fullscreen |
+
+- **Quick Menu navigation:** Arrow keys / `WASD` / D-pad / mouse to highlight, `Left`/`Right` (`A`/`D`) to adjust settings, `Enter` / `Space` / Left Click / **Cross (A)** to select, and `Esc` / `Backspace` / Right Click / `F1` / **Circle (B)** to go back or close.
+- **Controller & keyboard remapping:** Standard USB/Bluetooth gamepads work automatically. You can view or rebind all keyboard/mouse controls in-game via **`F1` → Change keys** (saved to `keys.ini`). Default keyboard bindings use Arrow keys (D-pad), `WASD` (Left Stick), `Space`/`Enter` (Cross), `E`/Middle Mouse (Circle), Left/Right Mouse (Square/Triangle), `Esc` (Start), and `Tab`/`Backspace` (Select).
+
+---
+
 ## Runtime Environment Variables (`ps2run`)
 
 | Variable | Effect |
