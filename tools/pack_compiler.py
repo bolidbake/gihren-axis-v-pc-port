@@ -239,6 +239,73 @@ def _extract_mrg_tx_layouts(buf: bytes) -> list[tuple[bytes, tuple[int, ...]]]:
     return results
 
 
+def _extract_mrg_tx_palettes(buf: bytes) -> list[tuple[bytes, bytes]]:
+    """Walk MRG\\0 or PSET containers to extract paired (TX\\0\\0, PL\\0\\0) chunks."""
+    if len(buf) >= 16 and buf[:4] == b"PSET":
+        ti = buf.find(b"TX\x00\x00")
+        pi = buf.find(b"PL\x00\x00")
+        if ti >= 0 and pi >= 0:
+            tx_sz = struct.unpack_from("<I", buf, ti + 4)[0]
+            pl_sz = struct.unpack_from("<I", buf, pi + 4)[0]
+            return [(buf[ti : ti + tx_sz], buf[pi : pi + pl_sz])]
+        return []
+
+    results: list[tuple[bytes, bytes]] = []
+
+    def walk(chunk: bytes) -> None:
+        if len(chunk) < 16 or chunk[:4] != b"MRG\x00":
+            return
+        tot, nsub = struct.unpack_from("<II", chunk, 4)
+        if not (1 <= nsub <= 256) or 12 + nsub * 4 > len(chunk):
+            return
+        offs = struct.unpack_from(f"<{nsub}I", chunk, 12)
+        end_bound = min(tot, len(chunk))
+        subs = [chunk[o : (offs[i + 1] if i + 1 < nsub else end_bound)] for i, o in enumerate(offs)]
+        for i in range(len(subs) - 1):
+            if len(subs[i]) >= 12 and subs[i][:4] == b"TX\x00\x00" and len(subs[i + 1]) >= 12 and subs[i + 1][:4] == b"PL\x00\x00":
+                tx_sz = struct.unpack_from("<I", subs[i], 4)[0]
+                pl_sz = struct.unpack_from("<I", subs[i + 1], 4)[0]
+                results.append((subs[i][:tx_sz], subs[i + 1][:pl_sz]))
+        for sub in subs:
+            if len(sub) >= 16 and sub[:4] == b"MRG\x00":
+                walk(sub)
+
+    walk(buf)
+    return results
+
+
+def _extract_mrg_mp_maps(buf: bytes) -> list[tuple[bytes, bytes]]:
+    """Walk MRG\\0 containers to extract paired (TX\\0\\0, MP16/MP20) chunks."""
+    results: list[tuple[bytes, bytes]] = []
+
+    def walk(chunk: bytes) -> None:
+        if len(chunk) < 16 or chunk[:4] != b"MRG\x00":
+            return
+        tot, nsub = struct.unpack_from("<II", chunk, 4)
+        if not (1 <= nsub <= 256) or 12 + nsub * 4 > len(chunk):
+            return
+        offs = struct.unpack_from(f"<{nsub}I", chunk, 12)
+        end_bound = min(tot, len(chunk))
+        subs = [chunk[o : (offs[i + 1] if i + 1 < nsub else end_bound)] for i, o in enumerate(offs)]
+        for i, sub in enumerate(subs):
+            if len(sub) >= 12 and sub[:4] == b"TX\x00\x00":
+                tx_sz = struct.unpack_from("<I", sub, 4)[0]
+                mp = None
+                if i > 0 and len(subs[i - 1]) >= 12 and subs[i - 1][:4] in (b"MP16", b"MP20"):
+                    mp = subs[i - 1]
+                elif i + 1 < len(subs) and len(subs[i + 1]) >= 12 and subs[i + 1][:4] in (b"MP16", b"MP20"):
+                    mp = subs[i + 1]
+                if mp is not None:
+                    mp_sz = struct.unpack_from("<I", mp, 4)[0]
+                    results.append((sub[:tx_sz], mp[:mp_sz]))
+        for sub in subs:
+            if len(sub) >= 16 and sub[:4] == b"MRG\x00":
+                walk(sub)
+
+    walk(buf)
+    return results
+
+
 def _canonical_tile_lens(layouts: set[tuple[int, ...]]) -> tuple[int, ...]:
     """Compute a shared tile-segment layout compatible with every in_sub[3] break pattern."""
     if len(layouts) == 1:
@@ -274,6 +341,8 @@ def load_mkd_sprites(
     disc_dir: str,
     targets: set[tuple[int, str]],
     out_layouts: dict[tuple[int, int], tuple[int, ...]] | None = None,
+    out_palettes: dict[tuple[int, int], bytes] | None = None,
+    out_maps: dict[tuple[int, int], bytes] | None = None,
 ) -> dict[tuple[int, str, int], bytes]:
     need_kinds: dict[int, set[str]] = {}
     for fid, kind in targets:
@@ -303,8 +372,12 @@ def load_mkd_sprites(
                     p = ci + 4
             if "raw_tx" in kinds:
                 mrg_layouts = _extract_mrg_tx_layouts(d) if out_layouts is not None else []
+                mrg_palettes = _extract_mrg_tx_palettes(d) if out_palettes is not None else []
+                mrg_maps = _extract_mrg_mp_maps(d) if out_maps is not None else []
+                pl_by_tx = {tx: pl for tx, pl in mrg_palettes}
+                mp_by_tx = {tx: mp for tx, mp in mrg_maps}
                 p = 0
-                idx = 0
+                found_raw: list[tuple[bytes, bool]] = []
                 while True:
                     ti = d.find(b"TX\x00\x00", p)
                     if ti == -1:
@@ -312,21 +385,38 @@ def load_mkd_sprites(
                     if ti + 16 <= len(d):
                         sz, w, h = struct.unpack_from("<IHH", d, ti + 4)
                         rb4 = ((w + 3) // 4) * 2
+                        rb8 = (w + 1) & ~1
+                        is_leg = rb4 * h == sz - 12 or w * h == sz - 12
+                        is_odd8 = (w & 1) == 1 and rb8 * h == sz - 12
                         valid = (
                             16 <= sz <= len(d) - ti
                             and 0 < w <= 1024
                             and 0 < h <= 1024
-                            and (rb4 * h == sz - 12 or w * h == sz - 12)
+                            and (is_leg or is_odd8)
                         )
                         if valid:
-                            raw_tx = d[ti : ti + sz]
-                            out[(fid, "raw_tx", idx)] = raw_tx
-                            if out_layouts is not None and idx < len(mrg_layouts) and mrg_layouts[idx][0] == raw_tx:
-                                out_layouts[(fid, idx)] = mrg_layouts[idx][1]
-                            idx += 1
+                            found_raw.append((d[ti : ti + sz], is_leg))
                             p = ti + max(4, sz & ~3)
                             continue
                     p = ti + 4
+                has_leg = any(is_leg for _r, is_leg in found_raw)
+                selected_raw = [r for r, is_leg in found_raw if (is_leg or not has_leg)]
+                for idx, raw_tx in enumerate(selected_raw):
+                    out[(fid, "raw_tx", idx)] = raw_tx
+                    if out_layouts is not None and idx < len(mrg_layouts) and mrg_layouts[idx][0] == raw_tx:
+                        out_layouts[(fid, idx)] = mrg_layouts[idx][1]
+                    if out_palettes is not None:
+                        pl = pl_by_tx.get(raw_tx)
+                        if pl is None and idx < len(mrg_palettes) and mrg_palettes[idx][0] == raw_tx:
+                            pl = mrg_palettes[idx][1]
+                        if pl is not None:
+                            out_palettes[(fid, idx)] = pl
+                    if out_maps is not None:
+                        mp = mp_by_tx.get(raw_tx)
+                        if mp is None and idx < len(mrg_maps) and mrg_maps[idx][0] == raw_tx:
+                            mp = mrg_maps[idx][1]
+                        if mp is not None:
+                            out_maps[(fid, idx)] = mp
     return out
 
 
@@ -917,8 +1007,507 @@ class SpriteRenderer:
         assert len(res) == sz
         return res
 
-    def encode_tx_4bpp(self, orig_tx: bytes, entry: dict) -> bytes:
+    def encode_tutorial_8bpp(self, orig_tx: bytes, orig_pl: bytes | None, entry: dict) -> bytes:
+        """Erase JP title/body rects and render crisp EN text into a 640x448 8bpp tutorial page."""
+        _magic, sz, w, h = struct.unpack_from("<4sIHH", orig_tx, 0)
+        assert w * h == sz - 12, (w, h, sz)
+        px = bytearray(orig_tx[12:])
+        bg_idx = px[110 * w + 625]
+
+        if orig_pl and len(orig_pl) >= 12 + 256 * 2:
+            cols = []
+            for idx in range(256):
+                v = struct.unpack_from("<H", orig_pl, 12 + idx * 2)[0]
+                cols.append((
+                    (v & 31) * 255 // 31,
+                    ((v >> 5) & 31) * 255 // 31,
+                    ((v >> 10) & 31) * 255 // 31,
+                    (v >> 15) & 1,
+                ))
+            grays = [
+                (i, (r + g + b) / 3.0)
+                for i, (r, g, b, a) in enumerate(cols)
+                if max(r, g, b) - min(r, g, b) <= 8 and a == 0
+            ]
+            if len(grays) < 4:
+                grays = [(i, (r + g + b) / 3.0) for i, (r, g, b, _a) in enumerate(cols) if max(r, g, b) - min(r, g, b) <= 12]
+            bg_luma = (cols[bg_idx][0] + cols[bg_idx][1] + cols[bg_idx][2]) / 3.0
+            fg_cands = [lum for _i, lum in grays if lum >= 100.0]
+            fg_luma = min(fg_cands, key=lambda lum: abs(lum - 110.0)) if fg_cands else max(lum for _i, lum in grays)
+        else:
+            grays = [(bg_idx, 24.0), (255, 106.0)]
+            bg_luma = 24.0
+            fg_luma = 106.0
+
+        alpha_lut = [bg_idx] * 256
+        for a in range(24, 256):
+            target = bg_luma + (fg_luma - bg_luma) * ((a - 24) / 231.0)
+            alpha_lut[a] = min(grays, key=lambda kv: abs(kv[1] - target))[0]
+
+        tx0, ty0, tx1, ty1 = 16, 16, 444, 100
+        for yy in range(ty0, ty1):
+            row_off = yy * w
+            px[row_off + tx0 : row_off + tx1] = bytes([bg_idx]) * (tx1 - tx0)
+
+        title = entry.get("title", "").strip()
+        if title:
+            tw, th = tx1 - tx0, ty1 - ty0
+            tmask = Image.new("L", (tw, th), 0)
+            tdraw = ImageDraw.Draw(tmask)
+            fnt = self.fit_single_line(tdraw, title, tw - 12, 42, min_fs=16, bold=True)
+            sym_sz = max(8, fnt.size - 2)
+            if self.measure_inline(tdraw, title, fnt, sym_sz) > tw - 8:
+                self.overflows.append((entry.get("file_id"), w, h, f"TUT TITLE: {title}"))
+            self.draw_inline(tdraw, 8, th / 2.0, title, fnt, sym_sz)
+            tpx = tmask.load()
+            for yy in range(th):
+                row_off = (ty0 + yy) * w + tx0
+                for xx in range(tw):
+                    a = tpx[xx, yy]
+                    if a >= 24:
+                        px[row_off + xx] = alpha_lut[a]
+
+        bx0, by0, bx1, by1 = 344, 104, 628, 394
+        for yy in range(by0, by1):
+            row_off = yy * w
+            px[row_off + bx0 : row_off + bx1] = bytes([bg_idx]) * (bx1 - bx0)
+
+        body = entry.get("body", "").strip()
+        if body:
+            bw, bh = bx1 - bx0, by1 - by0
+            pad_x, pad_y = 6, 6
+            avail_w = bw - 2 * pad_x
+            avail_h = bh - 2 * pad_y
+            bmask = Image.new("L", (bw, bh), 0)
+            bdraw = ImageDraw.Draw(bmask)
+            chosen_fnt = self.load_font(12, bold=False)
+            chosen_lines = self.wrap_paragraphs(bdraw, body, chosen_fnt, 10, avail_w)
+            chosen_lh = 15
+            fitted = False
+            for fs in range(22, 11, -1):
+                fnt = self.load_font(fs, bold=False)
+                sym_sz = max(8, fs - 2)
+                lines = self.wrap_paragraphs(bdraw, body, fnt, sym_sz, avail_w)
+                line_h = fs + max(3, fs // 4)
+                tot_h = sum(line_h if ln else max(6, line_h // 2) for ln in lines)
+                if tot_h <= avail_h and all(self.measure_inline(bdraw, ln, fnt, sym_sz) <= avail_w for ln in lines):
+                    chosen_fnt = fnt
+                    chosen_lines = lines
+                    chosen_lh = line_h
+                    fitted = True
+                    break
+            if not fitted:
+                self.overflows.append((entry.get("file_id"), w, h, f"TUT BODY: {body}"))
+            sym_sz = max(8, chosen_fnt.size - 2)
+            y_cur = float(pad_y)
+            for ln in chosen_lines:
+                if not ln:
+                    y_cur += max(6, chosen_lh // 2)
+                    continue
+                self.draw_inline(bdraw, pad_x, y_cur + chosen_lh / 2.0, ln, chosen_fnt, sym_sz)
+                y_cur += chosen_lh
+            bpx = bmask.load()
+            for yy in range(bh):
+                row_off = (by0 + yy) * w + bx0
+                for xx in range(bw):
+                    a = bpx[xx, yy]
+                    if a >= 24:
+                        px[row_off + xx] = alpha_lut[a]
+
+        res = orig_tx[:12] + bytes(px)
+        assert len(res) == sz
+        return res
+
+    def encode_font_1101(self, orig_tx: bytes, entry: dict) -> bytes:
+        """Replace 0-9/A-Z/a-z cells in MKD3 ID 1101 (512x80) with uniform condensed glyphs."""
+        _magic, sz, w, h = struct.unpack_from("<4sIHH", orig_tx, 0)
+        assert (w, h) == (512, 80), (w, h)
+        grid = unpack_4bpp(orig_tx)
+        fnt = self.load_font(int(entry.get("font_size", 14)), bold=False)
+
+        probe = Image.new("L", (16, 16), 0)
+        ImageDraw.Draw(probe).text((2, 0), "H", fill=255, font=fnt)
+        h_ys = [y for y in range(16) for x in range(16) if probe.getpixel((x, y)) >= 64]
+        h_bot = max(h_ys) if h_ys else 12
+        y_top = int(entry.get("baseline_y", 12)) - h_bot
+
+        cells: list[tuple[str, int]] = []
+        if entry.get("replace_digits", True):
+            cells.extend((chr(ord("0") + i), 6 + i) for i in range(10))
+        cells.extend((chr(ord("A") + i), 16 + i) for i in range(26))
+        cells.extend((chr(ord("a") + i), 108 + i) for i in range(26))
+
+        for ch, gi in cells:
+            im = Image.new("L", (16, 16), 0)
+            d = ImageDraw.Draw(im)
+            bb = d.textbbox((0, 0), ch, font=fnt)
+            gw = bb[2] - bb[0]
+            x0 = max(0, (16 - gw) // 2 - bb[0])
+            d.text((x0, y_top), ch, fill=255, font=fnt)
+            cx, cy = (gi % 32) * 16, (gi // 32) * 16
+            for yy in range(16):
+                row = grid[cy + yy]
+                for xx in range(16):
+                    a = im.getpixel((xx, yy))
+                    row[cx + xx] = 0 if a == 0 else min(15, (a * 15 + 127) // 255)
+
+        res = pack_4bpp(orig_tx[:12], grid)
+        assert len(res) == sz
+        return res
+
+    def encode_char_card_8bpp(self, orig_tx: bytes, orig_pl: bytes | None, entry: dict) -> bytes:
+        """Erase JP nameplate box(es) on a 450x249 8bpp character card and render EN name(s)."""
+        _magic, sz, w, h = struct.unpack_from("<4sIHH", orig_tx, 0)
+        assert w * h == sz - 12 and orig_pl is not None and len(orig_pl) >= 12 + 256 * 2, (w, h, sz)
+        px = bytearray(orig_tx[12:])
+        cols = []
+        for idx in range(256):
+            v = struct.unpack_from("<H", orig_pl, 12 + idx * 2)[0]
+            cols.append(((v & 31) * 255 // 31, ((v >> 5) & 31) * 255 // 31, ((v >> 10) & 31) * 255 // 31))
+
+        vbars = [
+            x for x in range(w)
+            if all(cols[px[y * w + x]][0] + cols[px[y * w + x]][1] + cols[px[y * w + x]][2] > 420 for y in range(203, 234))
+        ]
+        segs: list[list[int]] = []
+        for x in vbars:
+            if not segs or x > segs[-1][1] + 1:
+                segs.append([x, x])
+            else:
+                segs[-1][1] = x
+
+        boxes: list[tuple[int, int, int, int]] = []
+        i = 0
+        while i + 1 < len(segs):
+            bx0, bx1 = segs[i][1] + 1, segs[i + 1][0] - 1
+            if bx1 - bx0 >= 36:
+                top_ys = [y for y in range(199, 210) if all(sum(cols[px[y * w + xx]]) > 420 for xx in range(bx0, bx1 + 1))]
+                bot_ys = [y for y in range(225, 240) if all(sum(cols[px[y * w + xx]]) > 420 for xx in range(bx0, bx1 + 1))]
+                if top_ys and bot_ys and min(bot_ys) - max(top_ys) >= 12:
+                    boxes.append((bx0, max(top_ys), bx1, min(bot_ys)))
+                    i += 2
+                    continue
+            i += 1
+
+        names = list(entry.get("names", []))
+        if len(boxes) != len(names):
+            raise RuntimeError(f"char_card_8bpp {entry.get('file_id')}: {len(boxes)} boxes != {len(names)} names")
+
+        grays = [(idx, (r + g + b) / 3.0) for idx, (r, g, b) in enumerate(cols) if max(r, g, b) - min(r, g, b) <= 12]
+        fg_luma = max(lum for _idx, lum in grays) if grays else 220.0
+
+        for (bx0, top_y, bx1, bot_y), name in zip(boxes, names):
+            y_bevel_top = top_y + 1
+            y_bevel_bot = bot_y - 1
+            y0 = top_y + 2
+            y1 = bot_y - 2
+            bw, bh = bx1 - bx0 + 1, y1 - y0 + 1
+            bg_idx = Counter(
+                px[yy * w + xx] for yy in range(y0, y1 + 1) for xx in range(bx0, bx1 + 1)
+            ).most_common(1)[0][0]
+            bevel_top_idx = Counter(
+                px[y_bevel_top * w + xx] for xx in range(bx0, bx1 + 1)
+            ).most_common(1)[0][0]
+            bevel_bot_idx = Counter(
+                px[y_bevel_bot * w + xx] for xx in range(bx0, bx1 + 1)
+            ).most_common(1)[0][0]
+            px[y_bevel_top * w + bx0 : y_bevel_top * w + bx1 + 1] = bytes([bevel_top_idx]) * bw
+            px[y_bevel_bot * w + bx0 : y_bevel_bot * w + bx1 + 1] = bytes([bevel_bot_idx]) * bw
+            for yy in range(y0, y1 + 1):
+                row_off = yy * w
+                px[row_off + bx0 : row_off + bx1 + 1] = bytes([bg_idx]) * bw
+
+            txt = name.strip()
+            if not txt:
+                continue
+            bg_luma = sum(cols[bg_idx]) / 3.0
+            alpha_lut = [bg_idx] * 256
+            for a in range(24, 256):
+                target = bg_luma + (fg_luma - bg_luma) * ((a - 24) / 231.0)
+                alpha_lut[a] = min(grays, key=lambda kv: abs(kv[1] - target))[0]
+            mask = Image.new("L", (bw, bh), 0)
+            draw = ImageDraw.Draw(mask)
+            fnt = self.fit_single_line(draw, txt, bw - 12, 18, min_fs=8, bold=True)
+            sym_sz = max(8, fnt.size - 2)
+            tw_px = self.measure_inline(draw, txt, fnt, sym_sz)
+            if tw_px > bw - 8:
+                self.overflows.append((entry.get("file_id"), bw, bh, f"CARD: {txt}"))
+            self.draw_inline(draw, max(0.0, (bw - tw_px) / 2.0), bh / 2.0, txt, fnt, sym_sz)
+            mpx = mask.load()
+            for yy in range(bh):
+                row_off = (y0 + yy) * w + bx0
+                for xx in range(bw):
+                    a = mpx[xx, yy]
+                    if a >= 24:
+                        px[row_off + xx] = alpha_lut[a]
+
+        res = orig_tx[:12] + bytes(px)
+        assert len(res) == sz
+        return res
+
+    def encode_campaign_banner_8bpp(self, orig_tx: bytes, orig_pl: bytes | None, entry: dict) -> bytes:
+        """Place a clean rounded dark plate over JP text on a 639x186 8bpp campaign banner and render EN title/subtitle."""
+        _magic, sz, w, h = struct.unpack_from("<4sIHH", orig_tx, 0)
+        rb = (w + 1) & ~1
+        assert rb * h == sz - 12 and orig_pl is not None and len(orig_pl) >= 12 + 256 * 2, (w, h, sz)
+        px = bytearray(orig_tx[12:])
+
+        cols: list[tuple[int, int, int]] = []
+        for idx in range(256):
+            v = struct.unpack_from("<H", orig_pl, 12 + idx * 2)[0]
+            cols.append(((v & 31) * 255 // 31, ((v >> 5) & 31) * 255 // 31, ((v >> 10) & 31) * 255 // 31))
+
+        grays = [(idx, (r + g + b) / 3.0) for idx, (r, g, b) in enumerate(cols) if max(r, g, b) - min(r, g, b) <= 18]
+        if len(grays) < 4:
+            grays = [(idx, (r + g + b) / 3.0) for idx, (r, g, b) in enumerate(cols)]
+        bg_idx, bg_luma = min(grays, key=lambda kv: kv[1])
+        border_idx = min(grays, key=lambda kv: abs(kv[1] - 58.0))[0]
+        fg_luma = max(lum for _idx, lum in grays)
+
+        x0, y0, x1, y1 = 28, 52, w - 29, 150
+        pw, ph = x1 - x0 + 1, y1 - y0 + 1
+        plate_mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(plate_mask).rounded_rectangle((x0, y0, x1, y1), radius=10, fill=255)
+        edge_mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(edge_mask).rounded_rectangle((x0, y0, x1, y1), radius=10, outline=255, width=1)
+        pmpx = plate_mask.load()
+        empx = edge_mask.load()
+        for yy in range(y0, y1 + 1):
+            row_off = yy * rb
+            for xx in range(x0, x1 + 1):
+                if empx[xx, yy] >= 128:
+                    px[row_off + xx] = border_idx
+                elif pmpx[xx, yy] >= 128:
+                    px[row_off + xx] = bg_idx
+
+        def composite_line(txt: str, y_center: float, max_w: int, max_fs: int, min_fs: int, bold: bool, target_hi: float) -> None:
+            if not txt:
+                return
+            lut = [bg_idx] * 256
+            for a in range(24, 256):
+                target = bg_luma + (target_hi - bg_luma) * ((a - 24) / 231.0)
+                lut[a] = min(grays, key=lambda kv: abs(kv[1] - target))[0]
+            lm = Image.new("L", (pw, ph), 0)
+            ld = ImageDraw.Draw(lm)
+            fnt = self.fit_single_line(ld, txt, max_w, max_fs, min_fs=min_fs, bold=bold)
+            sym_sz = max(8, fnt.size - 2)
+            tw_px = self.measure_inline(ld, txt, fnt, sym_sz)
+            if tw_px > pw - 16:
+                self.overflows.append((entry.get("file_id"), pw, ph, f"BANNER: {txt}"))
+            self.draw_inline(ld, max(0.0, (pw - tw_px) / 2.0), y_center - y0, txt, fnt, sym_sz)
+            lpx = lm.load()
+            for yy in range(ph):
+                row_off = (y0 + yy) * rb + x0
+                for xx in range(pw):
+                    a = lpx[xx, yy]
+                    if a >= 24:
+                        px[row_off + xx] = lut[a]
+
+        title = entry.get("title", "").strip()
+        subtitle = entry.get("subtitle", "").strip()
+        composite_line(title, y0 + 36.0, pw - 36, 40, 20, True, fg_luma)
+        composite_line(subtitle, y0 + 76.0, pw - 40, 17, 11, False, bg_luma + (fg_luma - bg_luma) * 0.78)
+
+        res = orig_tx[:12] + bytes(px)
+        assert len(res) == sz
+        return res
+
+    def encode_mp_tiled(self, orig_tx: bytes, orig_mp: bytes, entry: dict) -> tuple[bytes, bytes]:
+        """Render an English campaign logo or ending page and pack tiles + MP16/MP20 tilemap."""
+        _magic, tx_sz, ow, oh = struct.unpack_from("<4sIHH", orig_tx, 0)
+        mp_magic = orig_mp[:4]
+        if mp_magic == b"MP16":
+            _m, msz, mw, mh = struct.unpack_from("<4sIHH", orig_mp, 0)
+            hdr_len = 12
+            tw, th = 16, 16
+            cols, rows = ow // tw, oh // th
+        elif mp_magic == b"MP20":
+            _m, msz, mw, mh, cols, rows, tw, th = struct.unpack_from("<4sIHHHHHH", orig_mp, 0)
+            hdr_len = 20
+        else:
+            raise ValueError(f"Unsupported MP header: {mp_magic!r}")
+        assert len(orig_mp) == hdr_len + mw * mh * 2 == msz, (len(orig_mp), hdr_len + mw * mh * 2, msz)
+
+        cw, ch = mw * tw, mh * th
+        max_tiles = cols * rows - 1
+        mode = entry.get("mode", "ending")
+
+        def pack_canvas(grid_canvas: list[list[int]], forced_active: set[tuple[int, int]] | None = None) -> tuple[list[list[int]], list[int], int]:
+            out_grid = [[0] * ow for _ in range(oh)]
+            out_tiles = [0] * (mw * mh)
+            tid = 0
+            for ty_i in range(mh):
+                by = ty_i * th
+                for tx_i in range(mw):
+                    bx = tx_i * tw
+                    if forced_active is not None:
+                        use_tile = (ty_i, tx_i) in forced_active
+                    else:
+                        use_tile = False
+                        for yy in range(th):
+                            row_slice = grid_canvas[by + yy]
+                            for xx in range(tw):
+                                if row_slice[bx + xx]:
+                                    use_tile = True
+                                    break
+                            if use_tile:
+                                break
+                    if not use_tile:
+                        continue
+                    tid += 1
+                    out_tiles[ty_i * mw + tx_i] = tid
+                    if tid <= max_tiles:
+                        dx = (tid % cols) * tw
+                        dy = (tid // cols) * th
+                        for yy in range(th):
+                            out_grid[dy + yy][dx : dx + tw] = grid_canvas[by + yy][bx : bx + tw]
+            return out_grid, out_tiles, tid
+
+        best_pack: tuple[list[list[int]], list[int], int] | None = None
+        forced_active = entry.get("_mp_active")
+        forced_fs = entry.get("_mp_fs")
+
+        if mode == "logo":
+            lines = [ln.strip() for ln in entry.get("lines", []) if ln.strip()]
+            avail_w = cw - 64
+            avail_h = ch - 64
+            fs_list = [int(forced_fs)] if forced_fs else list(range(int(entry.get("max_fs", 42)), 15, -2))
+            for fs in fs_list:
+                fnt = self.load_font(fs, bold=True)
+                sym_sz = max(10, fs - 2)
+                probe = ImageDraw.Draw(Image.new("L", (1, 1), 0))
+                if not all(self.measure_inline(probe, ln, fnt, sym_sz) <= avail_w for ln in lines):
+                    continue
+                line_h = fs + max(8, fs // 4)
+                tot_h = line_h * len(lines)
+                if tot_h > avail_h:
+                    continue
+                mask = Image.new("L", (cw, ch), 0)
+                md = ImageDraw.Draw(mask)
+                y_cur = (ch - tot_h) / 2.0
+                for ln in lines:
+                    tw_px = self.measure_inline(md, ln, fnt, sym_sz)
+                    self.draw_inline(md, max(0.0, (cw - tw_px) / 2.0), y_cur + line_h / 2.0, ln, fnt, sym_sz)
+                    y_cur += line_h
+                mpx = mask.load()
+                cg = [[0] * cw for _ in range(ch)]
+                for y in range(ch):
+                    row = cg[y]
+                    for x in range(cw):
+                        a = mpx[x, y]
+                        if a >= 48:
+                            row[x] = 7 + min(8, int(round(((a - 48) / 207.0) * 8)))
+                for y in range(ch):
+                    for x in range(cw):
+                        if cg[y][x] == 0 and any(
+                            0 <= x + dx < cw and 0 <= y + dy < ch and cg[y + dy][x + dx] >= 7
+                            for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+                        ):
+                            cg[y][x] = 1
+                cand = pack_canvas(cg, forced_active=forced_active)
+                if cand[2] <= max_tiles:
+                    best_pack = cand
+                    break
+            if best_pack is None:
+                self.overflows.append((entry.get("file_id"), ow, oh, f"LOGO OVERFLOW: {lines}"))
+                best_pack = ([[0] * ow for _ in range(oh)], [0] * (mw * mh), 0)
+        else:
+            text = entry.get("en", "").strip()
+            avail_w = cw - 48
+            avail_h = ch - 34
+            fs_list = [int(forced_fs)] if forced_fs else list(range(int(entry.get("max_fs", 22)), 11, -1))
+            for fs in fs_list:
+                fnt = self.load_font(fs, bold=False)
+                sym_sz = max(8, fs - 2)
+                probe = ImageDraw.Draw(Image.new("L", (1, 1), 0))
+                line_h = fs + 4
+                rendered_lines: list[tuple[str, bool]] = []
+                for para in text.split("\n"):
+                    ps = para.strip()
+                    if not ps:
+                        rendered_lines.append(("", False))
+                        continue
+                    is_heading = (ps.startswith("—") and ps.endswith("—")) or (ps.startswith("-") and ps.endswith("-"))
+                    for ln in self.wrap_paragraphs(probe, ps, fnt, sym_sz, avail_w):
+                        rendered_lines.append((ln, is_heading))
+                tot_h = sum(line_h if ln else max(6, line_h // 2) for ln, _h in rendered_lines)
+                if tot_h > avail_h or not all(self.measure_inline(probe, ln, fnt, sym_sz) <= avail_w for ln, _h in rendered_lines if ln):
+                    continue
+                mask = Image.new("L", (cw, ch), 0)
+                md = ImageDraw.Draw(mask)
+                y_cur = 10.0
+                for ln, is_h in rendered_lines:
+                    if not ln:
+                        y_cur += max(6, line_h // 2)
+                        continue
+                    if is_h:
+                        tw_px = self.measure_inline(md, ln, fnt, sym_sz)
+                        self.draw_inline(md, max(0.0, (cw - tw_px) / 2.0), y_cur + line_h / 2.0, ln, fnt, sym_sz)
+                    else:
+                        self.draw_inline(md, 24.0, y_cur + line_h / 2.0, ln, fnt, sym_sz)
+                    y_cur += line_h
+                raw = mask.tobytes().translate(_DIALOGUE_NIB_LUT)
+                cg = [list(raw[y * cw : (y + 1) * cw]) for y in range(ch)]
+                cand = pack_canvas(cg, forced_active=forced_active)
+                if cand[2] <= max_tiles:
+                    best_pack = cand
+                    break
+            if best_pack is None:
+                self.overflows.append((entry.get("file_id"), ow, oh, f"ENDING OVERFLOW: {text[:60]}"))
+                best_pack = ([[0] * ow for _ in range(oh)], [0] * (mw * mh), 0)
+
+        out_grid, out_tiles, _tid = best_pack
+        new_tx = pack_4bpp(orig_tx[:12], out_grid)
+        new_mp = orig_mp[:hdr_len] + struct.pack(f"<{mw * mh}H", *out_tiles)
+        assert len(new_tx) == tx_sz and len(new_mp) == msz
+        return new_tx, new_mp
+
+    @staticmethod
+    def encode_rank_badge_4bpp(text: str, font_condensed: str, font_bold: str, w: int = 44, h: int = 19) -> bytes:
+        """Render a crisp 4bpp TX\\0\\0 rank badge quantized strictly to PSET 1102 pal[11] ramp (0..12)."""
+        font_path = font_condensed if (font_condensed and os.path.isfile(font_condensed)) else font_bold
+        mask = Image.new("L", (w, h), 0)
+        draw = ImageDraw.Draw(mask)
+        chosen = ImageFont.truetype(font_path, 10)
+        chosen_bbox = draw.textbbox((0, 0), text, font=chosen, anchor="lt")
+        for fs in range(16, 9, -1):
+            cand = ImageFont.truetype(font_path, fs)
+            bbox = draw.textbbox((0, 0), text, font=cand, anchor="lt")
+            bw = bbox[2] - bbox[0]
+            bh = bbox[3] - bbox[1]
+            if bw <= w - 4 and bh <= h - 3:
+                chosen = cand
+                chosen_bbox = bbox
+                break
+        bw = chosen_bbox[2] - chosen_bbox[0]
+        bh = chosen_bbox[3] - chosen_bbox[1]
+        dx = (w - bw) // 2 - chosen_bbox[0]
+        dy = (h - bh) // 2 - chosen_bbox[1]
+        draw.text((dx, dy), text, fill=255, font=chosen, anchor="lt")
+
+        px = mask.load()
+        grid = [[0] * w for _ in range(h)]
+        for y in range(h):
+            row = grid[y]
+            for x in range(w):
+                v = px[x, y]
+                if v >= 20:
+                    row[x] = min(12, max(1, (v * 12 + 127) // 255))
+        rb = ((w + 3) // 4) * 2
+        tx_sz = 12 + rb * h
+        header = struct.pack("<4sIHH", b"TX\x00\x00", tx_sz, w, h)
+        return pack_4bpp(header, grid)
+
+    def encode_tx_4bpp(self, orig_tx: bytes, entry: dict, orig_pl: bytes | None = None) -> bytes:
         style = entry["style"]
+        if style == "font_1101":
+            return self.encode_font_1101(orig_tx, entry)
+        if style == "char_card_8bpp":
+            return self.encode_char_card_8bpp(orig_tx, orig_pl, entry)
+        if style == "tutorial_8bpp":
+            return self.encode_tutorial_8bpp(orig_tx, orig_pl, entry)
+        if style == "campaign_banner_8bpp":
+            return self.encode_campaign_banner_8bpp(orig_tx, orig_pl, entry)
         if style == "inpaint_regions":
             return self.encode_inpaint_regions(orig_tx, entry)
         if style == "framed_box":
@@ -1053,13 +1642,7 @@ def load_sprite_entries(
             unit_off = int(dp_spec.get("unit_id_offset", 32))
             seen_fid: set[int] = set()
             shared_banner_titles = {
-                0x063AE400E2F1E486: "Titans MS Development",
-                0xBD7F9FD6130138F3: "Ground MS Development",
-                0x50DE57118FB01AEA: "United Maintenance Plan 3",
-                0x23A6DC9B91DF436A: "Bomber Development",
-                0xDE10EE3EA2889030: "Assault Boat Development",
-                0xE5F08D63EF888710: "Transport Plane Development",
-                0xB033D44F3A41F130: "Nu Gundam Enhancement",
+                int(k, 16): str(v) for k, v in dp_spec.get("shared_banner_titles", {}).items()
             }
             for dp in dev_plans:
                 v = int(dp["vaddr"], 16)
@@ -1137,9 +1720,15 @@ def compile_pack(
     packed: dict[int, bytes] = {}
     renderer = SpriteRenderer(f_cond, f_bold)
     if entries:
-        targets = {(int(e["file_id"]), e.get("kind", "cmp0")) for e in entries}
+        targets = {
+            (int(e["file_id"]), e.get("kind", "cmp0"))
+            for e in entries
+            if e.get("style") != "rank_badge_4bpp"
+        }
         tile_layouts: dict[tuple[int, int], tuple[int, ...]] = {}
-        orig_map = load_mkd_sprites(disc_dir, targets, out_layouts=tile_layouts)
+        palettes: dict[tuple[int, int], bytes] = {}
+        mp_maps: dict[tuple[int, int], bytes] = {}
+        orig_map = load_mkd_sprites(disc_dir, targets, out_layouts=tile_layouts, out_palettes=palettes, out_maps=mp_maps)
         hash_layouts: dict[int, set[tuple[int, ...]]] = {}
         for e in entries:
             if e.get("style") != "dialogue_strip":
@@ -1152,7 +1741,84 @@ def compile_pack(
                 hash_layouts.setdefault(h64, set()).add(lens)
         canonical_layouts = {h: _canonical_tile_lens(ls) for h, ls in hash_layouts.items()}
 
+        mp_groups: dict[int, list[dict]] = {}
         for e in entries:
+            if e.get("style") != "mp_tiled":
+                continue
+            mp_h = fnv1a_64(mp_maps[(int(e["file_id"]), int(e["index"]))])
+            mp_groups.setdefault(mp_h, []).append(e)
+        for _mp_h, grp in mp_groups.items():
+            if len(grp) <= 1:
+                continue
+            orig_mp = mp_maps[(int(grp[0]["file_id"]), int(grp[0]["index"]))]
+            orig_tx0 = orig_map[(int(grp[0]["file_id"]), grp[0].get("kind", "cmp0"), int(grp[0]["index"]))]
+            _, _, ow0, oh0 = struct.unpack_from("<4sIHH", orig_tx0, 0)
+            if orig_mp[:4] == b"MP20":
+                _m, _msz, mw0, mh0, cols0, rows0, tw0, th0 = struct.unpack_from("<4sIHHHHHH", orig_mp, 0)
+            else:
+                _m, _msz, mw0, mh0 = struct.unpack_from("<4sIHH", orig_mp, 0)
+                tw0 = th0 = 16
+                cols0, rows0 = ow0 // 16, oh0 // 16
+            cw0, ch0, max_t0 = mw0 * tw0, mh0 * th0, cols0 * rows0 - 1
+            for fs_try in range(int(grp[0].get("max_fs", 22)), 11, -1):
+                fnt = renderer.load_font(fs_try, bold=False)
+                sym_sz = max(8, fs_try - 2)
+                probe = ImageDraw.Draw(Image.new("L", (1, 1), 0))
+                line_h = fs_try + 4
+                avail_w, avail_h = cw0 - 48, ch0 - 34
+                union_active: set[tuple[int, int]] = set()
+                all_fit = True
+                for ge in grp:
+                    rendered_lines: list[tuple[str, bool]] = []
+                    for para in ge.get("en", "").strip().split("\n"):
+                        ps = para.strip()
+                        if not ps:
+                            rendered_lines.append(("", False))
+                            continue
+                        is_h = (ps.startswith("—") and ps.endswith("—")) or (ps.startswith("-") and ps.endswith("-"))
+                        for ln in renderer.wrap_paragraphs(probe, ps, fnt, sym_sz, avail_w):
+                            rendered_lines.append((ln, is_h))
+                    tot_h = sum(line_h if ln else max(6, line_h // 2) for ln, _h in rendered_lines)
+                    if tot_h > avail_h or not all(renderer.measure_inline(probe, ln, fnt, sym_sz) <= avail_w for ln, _h in rendered_lines if ln):
+                        all_fit = False
+                        break
+                    mask = Image.new("L", (cw0, ch0), 0)
+                    md = ImageDraw.Draw(mask)
+                    y_cur = 10.0
+                    for ln, is_h in rendered_lines:
+                        if not ln:
+                            y_cur += max(6, line_h // 2)
+                            continue
+                        if is_h:
+                            tw_px = renderer.measure_inline(md, ln, fnt, sym_sz)
+                            renderer.draw_inline(md, max(0.0, (cw0 - tw_px) / 2.0), y_cur + line_h / 2.0, ln, fnt, sym_sz)
+                        else:
+                            renderer.draw_inline(md, 24.0, y_cur + line_h / 2.0, ln, fnt, sym_sz)
+                        y_cur += line_h
+                    raw = mask.tobytes().translate(_DIALOGUE_NIB_LUT)
+                    for ty_i in range(mh0):
+                        for tx_i in range(mw0):
+                            if any(raw[(ty_i * th0 + yy) * cw0 + (tx_i * tw0 + xx)] for yy in range(th0) for xx in range(tw0)):
+                                union_active.add((ty_i, tx_i))
+                if all_fit and len(union_active) <= max_t0:
+                    for ge in grp:
+                        ge["_mp_fs"] = fs_try
+                        ge["_mp_active"] = union_active
+                    break
+
+        for e in entries:
+            if e.get("style") == "rank_badge_4bpp":
+                rank_id = int(e["rank_id"])
+                key = f"GIHREN_RANK_BADGE_{rank_id:02d}".encode("ascii")
+                h64 = fnv1a_64(key)
+                packed[h64] = renderer.encode_rank_badge_4bpp(
+                    e["en"],
+                    f_cond,
+                    f_bold,
+                    int(e.get("w", 44)),
+                    int(e.get("h", 19)),
+                )
+                continue
             fid = int(e["file_id"])
             kind = e.get("kind", "cmp0")
             idx = int(e["index"])
@@ -1170,10 +1836,29 @@ def compile_pack(
                     raise RuntimeError(f"Hash mismatch on {fid} {kind}#{idx}: {h64:#018x} != {exp_h64:#018x}")
             if e.get("style") == "dialogue_strip" and h64 in canonical_layouts:
                 e["_tile_lens"] = canonical_layouts[h64]
-            new_tx = renderer.encode_tx_4bpp(orig_tx, e)
+            if e.get("style") == "mp_tiled":
+                orig_mp = mp_maps[(fid, idx)]
+                mp_h64 = fnv1a_64(orig_mp)
+                if "mp_orig_fnv1a" in e:
+                    exp_mp = int(e["mp_orig_fnv1a"], 16)
+                    if mp_h64 != exp_mp:
+                        raise RuntimeError(f"MP hash mismatch on {fid} {kind}#{idx}: {mp_h64:#018x} != {exp_mp:#018x}")
+                new_tx, new_mp = renderer.encode_mp_tiled(orig_tx, orig_mp, e)
+                if mp_h64 in packed:
+                    if packed[mp_h64] != new_mp:
+                        raise RuntimeError(f"MP hash collision at {fid} {kind}#{idx} ({mp_h64:#018x})")
+                else:
+                    packed[mp_h64] = new_mp
+            else:
+                new_tx = renderer.encode_tx_4bpp(orig_tx, e, orig_pl=palettes.get((fid, idx)))
             if h64 in packed:
                 if packed[h64] != new_tx:
-                    raise RuntimeError(f"Hash collision with differing payload at {fid} {kind}#{idx} ({h64:#018x})")
+                    hint = (
+                        " (for shared dev_plan_banners hashes, add an override to dev_plan_banners.shared_banner_titles in plans_sprites.json)"
+                        if e.get("_src") == "dev_plan_banner"
+                        else ""
+                    )
+                    raise RuntimeError(f"Hash collision with differing payload at {fid} {kind}#{idx} ({h64:#018x}){hint}")
             else:
                 packed[h64] = new_tx
 

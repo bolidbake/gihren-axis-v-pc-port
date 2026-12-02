@@ -8,6 +8,7 @@ powered by [`ps2-native-recomp`](https://github.com/exoteric33/ps2-native-recomp
 
 - **Clean & Legal Distribution:** Ships **zero** copyrighted Sony/Bandai disc files, binaries, generated C++, or third-party translation patches.
 - **Play Vanilla Japanese or Modular Packs:** Plays the original Japanese PS2 release out of the box, or compiles and loads user-installed modular translation packs dynamically at runtime via `GIHREN_PACK_DIR` (with zero binary recompilation when switching packs).
+- **Author & Customize Packs (No AI Needed):** See [packs/README.md](packs/README.md) and `tools/pack_tools.py` (`inspect`, `validate`, `preview`) to edit an existing pack, dump Japanese sprites to PNGs with JSON skeletons, check CP932/hash constraints, and preview edits offline.
 - **Optional PSP English Patch Text Importer:** If you separately own/download a PSP *Menace of Axis V* English translation patch, the launcher can import Unit, Weapon, Pilot, and Location names (`EBOOT.BIN` + `ULJS00178.ini`) locally against your own PS2 disc image with strict PS2 per-slot bounds checking.
 - **Bundled Font & Font Toggle:** Includes Google's Apache-2.0 `Roboto-Condensed.ttf` (`assets/Roboto-Condensed.ttf`) for sharp narrow sprite rendering, with a **Use Bundled Font (Roboto Condensed)** toggle in the launcher (or `--use-system-font` in CLI) to use your system condensed font instead.
 - **Cross-Platform GUI & CLI:** Tkinter dark-theme launcher (`launcher.py`) plus full headless CLI support for automation (`--cli`), resolution scaling (`1x`/`2x`/`3x`), fullscreen, widescreen (`16:9`), custom window title, Linux native file-picker toggle, and desktop shortcut creation.
@@ -46,7 +47,7 @@ powered by [`ps2-native-recomp`](https://github.com/exoteric33/ps2-native-recomp
 python3 launcher.py --cli setup-recomp
 
 # 2. Install the modular English pack (skip steps 2-3 to play in Japanese)
-python3 launcher.py --cli install-pack "/path/to/gihren-en-pack-v1.zip"
+python3 launcher.py --cli install-pack "/path/to/gihren-en-pack-v2.1.zip"
 
 # 3. Build the native executable & compile the active pack
 #    (add --psp-patch "/path/to/PSP_English_Patch" beforehand via compile-pack if desired)

@@ -206,6 +206,153 @@ def patch_tx_unit(unit_path: str) -> bool:
     return changed
 
 
+def patch_font_unit(unit_path: str) -> bool:
+    text, eol = read_text_preserve_eol(unit_path)
+    changed = False
+    decls = (
+        'extern "C" void gihren_font_begin_str(std::uint32_t str_addr) __attribute__((weak));\n'
+        'extern "C" std::uint32_t gihren_font_xoff(std::uint32_t ch) __attribute__((weak));\n'
+        'extern "C" std::uint32_t gihren_font_advance(std::uint32_t ch) __attribute__((weak));'
+    )
+    if "gihren_font_begin_str(" not in text:
+        m = re.search(r"(^namespace\s+gen\s*\{)", text, re.MULTILINE)
+        if not m:
+            raise RuntimeError(f"Missing `namespace gen {{` anchor in {unit_path}")
+        text = text[: m.start()] + decls + "\n\n" + text[m.start() :]
+        changed = True
+
+    for label in ("L_0011B018:", "L_0011B198:"):
+        begin_call = "    if (gihren_font_begin_str) gihren_font_begin_str(c.r[4].w[0]);"
+        m = re.search(rf"^(?P<lbl>{re.escape(label)}[ \t]*\n)(?P<next>[^\n]*)", text, re.MULTILINE)
+        if not m:
+            raise RuntimeError(f"Missing font entry label `{label}` in {unit_path}")
+        if "gihren_font_begin_str(" not in m.group("next"):
+            text = text[: m.start()] + m.group("lbl") + begin_call + "\n" + m.group("next") + text[m.end() :]
+            changed = True
+
+    xoff_pairs = [
+        ("L_0011B0C0:", "L_0011B108:"),
+        ("L_0011B244:", "L_0011B290:"),
+    ]
+    old_st16 = "    st16((c.r[6].w[0] + 16u), static_cast<std::uint16_t>(c.r[17].w[0]));"
+    new_st16 = (
+        "    { const std::uint32_t xo = gihren_font_xoff ? gihren_font_xoff(ld8(c.r[18].w[0])) : 0u; "
+        "st16((c.r[6].w[0] + 16u), static_cast<std::uint16_t>(c.r[17].w[0] >= xo ? c.r[17].w[0] - xo : 0u)); }"
+    )
+    for l_start, l_end in xoff_pairs:
+        ms = re.search(rf"^{re.escape(l_start)}", text, re.MULTILINE)
+        me = re.search(rf"^{re.escape(l_end)}", text, re.MULTILINE)
+        if not ms or not me or me.start() <= ms.start():
+            raise RuntimeError(f"Missing block `{l_start}..{l_end}` in {unit_path}")
+        block = text[ms.start() : me.start()]
+        if "gihren_font_xoff" not in block:
+            if old_st16 not in block:
+                raise RuntimeError(f"Missing x-store anchor in `{l_start}..{l_end}` of {unit_path}")
+            block = block.replace(old_st16, new_st16, 1)
+            text = text[: ms.start()] + block + text[me.start() :]
+            changed = True
+
+    adv_pairs = [
+        ("L_0011B10C:", "L_0011B118:"),
+        ("L_0011B294:", "L_0011B2A0:"),
+    ]
+    old_adv = "set32(c.r[17], c.r[17].w[0] + 16u);"
+    new_adv = "set32(c.r[17], c.r[17].w[0] + (gihren_font_advance ? gihren_font_advance(ld8(c.r[18].w[0] - 1u)) : 16u));"
+    for l_start, l_end in adv_pairs:
+        ms = re.search(rf"^{re.escape(l_start)}", text, re.MULTILINE)
+        me = re.search(rf"^{re.escape(l_end)}", text, re.MULTILINE)
+        if not ms or not me or me.start() <= ms.start():
+            raise RuntimeError(f"Missing block `{l_start}..{l_end}` in {unit_path}")
+        block = text[ms.start() : me.start()]
+        if "gihren_font_advance" not in block:
+            if old_adv not in block:
+                raise RuntimeError(f"Missing advance anchor in `{l_start}..{l_end}` of {unit_path}")
+            block = block.replace(old_adv, new_adv, 1)
+            text = text[: ms.start()] + block + text[me.start() :]
+            changed = True
+
+    if changed:
+        write_text_preserve_eol(unit_path, text, eol)
+    return changed
+
+
+def patch_pset_unit(unit_path: str) -> bool:
+    text, eol = read_text_preserve_eol(unit_path)
+    changed = False
+    decls = (
+        'extern "C" std::uint32_t gihren_pset_prepare(std::uint32_t pset_addr, std::uint32_t body_len) __attribute__((weak));\n'
+        'extern "C" void gihren_pset_commit(std::uint32_t handle_addr) __attribute__((weak));'
+    )
+    if "gihren_pset_prepare(" not in text:
+        m = re.search(r"(^namespace\s+gen\s*\{)", text, re.MULTILINE)
+        if not m:
+            raise RuntimeError(f"Missing `namespace gen {{` anchor in {unit_path}")
+        text = text[: m.start()] + decls + "\n\n" + text[m.start() :]
+        changed = True
+
+    ms = re.search(r"^L_0010B6C0:", text, re.MULTILINE)
+    me = re.search(r"^L_0010B6D8:", text, re.MULTILINE)
+    if not ms or not me or me.start() <= ms.start():
+        raise RuntimeError(f"Missing block `L_0010B6C0..L_0010B6D8` in {unit_path}")
+    block = text[ms.start() : me.start()]
+    prep_anchor = "    c.r[4].d[0] = c.r[2].d[0] + 0ull;"
+    prep_inject = (
+        prep_anchor
+        + "\n    if (gihren_pset_prepare) { const std::uint32_t n = gihren_pset_prepare(c.r[17].w[0], c.r[2].w[0]); if (n > c.r[2].w[0]) c.r[4].d[0] = n; }"
+    )
+    if "gihren_pset_prepare(" not in block:
+        if prep_anchor not in block:
+            raise RuntimeError(f"Missing alloc size anchor in `L_0010B6C0..L_0010B6D8` of {unit_path}")
+        block = block.replace(prep_anchor, prep_inject, 1)
+        text = text[: ms.start()] + block + text[me.start() :]
+        changed = True
+
+    mc = re.search(r"^(?P<lbl>L_0010B708:[ \t]*\n)(?P<next>[^\n]*)", text, re.MULTILINE)
+    if not mc:
+        raise RuntimeError(f"Missing label `L_0010B708:` in {unit_path}")
+    if "gihren_pset_commit(" not in mc.group("next"):
+        commit_call = "    if (gihren_pset_commit) gihren_pset_commit(c.r[16].w[0]);"
+        text = text[: mc.start()] + mc.group("lbl") + commit_call + "\n" + mc.group("next") + text[mc.end() :]
+        changed = True
+
+    if changed:
+        write_text_preserve_eol(unit_path, text, eol)
+    return changed
+
+
+def patch_rank_unit(unit_path: str) -> bool:
+    text, eol = read_text_preserve_eol(unit_path)
+    changed = False
+    decl = 'extern "C" void gihren_on_pilot_rank_widget(std::uint32_t widget_addr, std::uint32_t slot_idx, std::uint32_t rank_id) __attribute__((weak));'
+    if "gihren_on_pilot_rank_widget(" not in text:
+        m = re.search(r"(^namespace\s+gen\s*\{)", text, re.MULTILINE)
+        if not m:
+            raise RuntimeError(f"Missing `namespace gen {{` anchor in {unit_path}")
+        text = text[: m.start()] + decl + "\n\n" + text[m.start() :]
+        changed = True
+
+    ms = re.search(r"^L_0015D534:", text, re.MULTILINE)
+    me = re.search(r"^L_0015D580:", text, re.MULTILINE)
+    if not ms or not me or me.start() <= ms.start():
+        raise RuntimeError(f"Missing block `L_0015D534..L_0015D580` in {unit_path}")
+    block = text[ms.start() : me.start()]
+    anchor = "st8((c.r[6].w[0] + 29u), static_cast<std::uint8_t>(c.r[2].w[0]));"
+    inject = (
+        anchor
+        + " if (gihren_on_pilot_rank_widget) gihren_on_pilot_rank_widget(c.r[6].w[0], c.r[18].w[0] - 1u, ld8(c.r[19].w[0] + 19u));"
+    )
+    if "gihren_on_pilot_rank_widget(" not in block:
+        if anchor not in block:
+            raise RuntimeError(f"Missing rank store anchor in `L_0015D534..L_0015D580` of {unit_path}")
+        block = block.replace(anchor, inject, 1)
+        text = text[: ms.start()] + block + text[me.start() :]
+        changed = True
+
+    if changed:
+        write_text_preserve_eol(unit_path, text, eol)
+    return changed
+
+
 def cmd_patch_generated(gen_dir: str) -> int:
     gen_dir = os.path.abspath(gen_dir)
     if not os.path.isdir(gen_dir):
@@ -222,6 +369,24 @@ def cmd_patch_generated(gen_dir: str) -> int:
         print(f"[overlay] patched TX hooks in {tx_unit}")
     else:
         print(f"[overlay] TX hooks already present in {tx_unit}")
+
+    font_unit = find_unit_with_labels(gen_dir, "unit_0006.cpp", ("L_0011B018:", "L_0011B10C:", "L_0011B198:", "L_0011B294:"))
+    if patch_font_unit(font_unit):
+        print(f"[overlay] patched font hooks in {font_unit}")
+    else:
+        print(f"[overlay] font hooks already present in {font_unit}")
+
+    pset_unit = find_unit_with_labels(gen_dir, "unit_0002.cpp", ("L_0010B6C0:", "L_0010B6D8:", "L_0010B708:"))
+    if patch_pset_unit(pset_unit):
+        print(f"[overlay] patched PSET hooks in {pset_unit}")
+    else:
+        print(f"[overlay] PSET hooks already present in {pset_unit}")
+
+    rank_unit = find_unit_with_labels(gen_dir, "unit_0017.cpp", ("L_0015D510:", "L_0015D534:", "L_0015D580:"))
+    if patch_rank_unit(rank_unit):
+        print(f"[overlay] patched pilot rank hook in {rank_unit}")
+    else:
+        print(f"[overlay] pilot rank hook already present in {rank_unit}")
     return 0
 
 
@@ -269,6 +434,30 @@ def cmd_check(recomp_dir: str, gen_dir: str | None) -> int:
             tx_txt, _ = read_text_preserve_eol(tx_unit)
             if tx_txt.count("gihren_on_tx_decoded(") < 3:
                 errors.append(f"{tx_unit}: expected weak decl + 2 gihren_on_tx_decoded calls")
+        except Exception as exc:
+            errors.append(str(exc))
+
+        try:
+            font_unit = find_unit_with_labels(gen_dir, "unit_0006.cpp", ("L_0011B018:", "L_0011B10C:", "L_0011B198:", "L_0011B294:"))
+            font_txt, _ = read_text_preserve_eol(font_unit)
+            if font_txt.count("gihren_font_begin_str(") < 3 or font_txt.count("gihren_font_xoff(") < 3 or font_txt.count("gihren_font_advance(") < 3:
+                errors.append(f"{font_unit}: expected proportional font hooks")
+        except Exception as exc:
+            errors.append(str(exc))
+
+        try:
+            pset_unit = find_unit_with_labels(gen_dir, "unit_0002.cpp", ("L_0010B6C0:", "L_0010B6D8:", "L_0010B708:"))
+            pset_txt, _ = read_text_preserve_eol(pset_unit)
+            if pset_txt.count("gihren_pset_prepare(") < 2 or pset_txt.count("gihren_pset_commit(") < 2:
+                errors.append(f"{pset_unit}: expected PSET 1102 expansion hooks")
+        except Exception as exc:
+            errors.append(str(exc))
+
+        try:
+            rank_unit = find_unit_with_labels(gen_dir, "unit_0017.cpp", ("L_0015D510:", "L_0015D534:", "L_0015D580:"))
+            rank_txt, _ = read_text_preserve_eol(rank_unit)
+            if rank_txt.count("gihren_on_pilot_rank_widget(") < 2:
+                errors.append(f"{rank_unit}: expected pilot rank widget hook")
         except Exception as exc:
             errors.append(str(exc))
 

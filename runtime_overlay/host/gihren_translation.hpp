@@ -23,3 +23,15 @@ extern "C" void gihren_on_asset_loaded(std::uint32_t dst, std::uint32_t size);
 
 // Called by sub_00113FA0 (CMP0 decompressor) at its returns with the uncompressed buffer and byte size.
 extern "C" void gihren_on_tx_decoded(std::uint32_t dst, std::uint32_t size);
+
+// Called by sub_0011B018 / sub_0011B198 (MKD3 ID 1101 UI string renderer) for proportional ASCII spacing.
+extern "C" void gihren_font_begin_str(std::uint32_t str_addr);
+extern "C" std::uint32_t gihren_font_xoff(std::uint32_t ch);
+extern "C" std::uint32_t gihren_font_advance(std::uint32_t ch);
+
+// Called by sub_0010B608 (PSET loader) to optionally expand MKD3 ID 1102 with English rank badges.
+extern "C" std::uint32_t gihren_pset_prepare(std::uint32_t pset_addr, std::uint32_t body_len);
+extern "C" void gihren_pset_commit(std::uint32_t handle_addr);
+
+// Called by Pilot Detail screen 1342 (0x0015D534 loop) when assigning the two kanji rank widgets (w10/w11).
+extern "C" void gihren_on_pilot_rank_widget(std::uint32_t widget_addr, std::uint32_t slot_idx, std::uint32_t rank_id);
