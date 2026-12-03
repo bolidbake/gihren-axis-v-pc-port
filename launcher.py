@@ -112,6 +112,15 @@ def default_config() -> dict:
     }
 
 
+def _is_foreign_os_path(path: str) -> bool:
+    p = path.strip()
+    if not p or os.path.exists(p):
+        return False
+    if platform.system() == "Windows":
+        return p.startswith("/") and not p.startswith("//")
+    return bool(re.match(r"^[A-Za-z]:[/\\]", p))
+
+
 def load_config() -> dict:
     cfg = default_config()
     if os.path.isfile(CONFIG_PATH):
@@ -122,9 +131,9 @@ def load_config() -> dict:
                 cfg.update(loaded)
         except Exception:
             pass
-    if not cfg.get("recomp_dir"):
+    if not cfg.get("recomp_dir") or _is_foreign_os_path(str(cfg.get("recomp_dir", ""))):
         cfg["recomp_dir"] = default_recomp_dir()
-    if not cfg.get("memcard_path"):
+    if not cfg.get("memcard_path") or _is_foreign_os_path(str(cfg.get("memcard_path", ""))):
         cfg["memcard_path"] = os.path.join(SAVES_DIR, "gihren.ps2")
     return cfg
 
@@ -997,7 +1006,7 @@ def run_cli(argv: list[str]) -> int:
     font_grp.add_argument("--use-system-font", action="store_true", help="Use OS font instead of bundled Roboto-Condensed.ttf")
     font_grp.add_argument("--use-bundled-font", action="store_true", help="Use bundled Roboto-Condensed.ttf (default)")
 
-    p_set = sub.add_parser("setup-recomp", help="Clone pinned ps2-native-recomp & apply runtime overlay")
+    p_set = sub.add_parser("setup-recomp", help="Download/clone pinned ps2-native-recomp & apply runtime overlay")
     p_set.add_argument("--recomp-dir", default=None)
     p_set.add_argument("--url", default=UPSTREAM_URL)
     p_set.add_argument("--commit", default=UPSTREAM_COMMIT)
@@ -1315,11 +1324,16 @@ def launch_gui() -> int:
             sync_cfg()
 
     ttk.Button(card, text="Browse...", command=browse_recomp).grid(row=2, column=2, padx=(6, 0), pady=4)
+    ttk.Label(
+        card,
+        text=f"Auto-downloads pinned ps2-native-recomp ({UPSTREAM_COMMIT}) if empty — no manual download or git needed.",
+        style="Muted.TLabel",
+    ).grid(row=3, column=1, columnspan=2, sticky="w", pady=(0, 6))
 
-    # Row 3: Translation Pack
-    ttk.Label(card, text="Translation Pack:").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
+    # Row 4: Translation Pack
+    ttk.Label(card, text="Translation Pack:").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
     pack_frame = ttk.Frame(card, style="Card.TFrame")
-    pack_frame.grid(row=3, column=1, columnspan=2, sticky="ew", pady=4)
+    pack_frame.grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
     pack_frame.columnconfigure(0, weight=1)
     pack_combo = ttk.Combobox(pack_frame, textvariable=v_pack, state="readonly")
     pack_combo.grid(row=0, column=0, sticky="ew")
@@ -1370,19 +1384,19 @@ def launch_gui() -> int:
         command=lambda: run_bg("Download Official EN Pack", do_download_en_pack),
     ).grid(row=0, column=2, padx=(6, 0))
 
-    # Row 4: Display options
-    ttk.Label(card, text="Display & Title:").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
+    # Row 5: Display options
+    ttk.Label(card, text="Display & Title:").grid(row=5, column=0, sticky="w", pady=4, padx=(0, 8))
     opt_frame = ttk.Frame(card, style="Card.TFrame")
-    opt_frame.grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
+    opt_frame.grid(row=5, column=1, columnspan=2, sticky="ew", pady=4)
     ttk.Label(opt_frame, text="Scale:").pack(side="left")
     ttk.Combobox(opt_frame, textvariable=v_scale, values=["1x", "2x", "3x"], width=4, state="readonly").pack(side="left", padx=(4, 12))
     ttk.Checkbutton(opt_frame, text="Fullscreen", variable=v_full).pack(side="left", padx=(0, 10))
     ttk.Checkbutton(opt_frame, text="Widescreen (16:9)", variable=v_wide).pack(side="left", padx=(0, 12))
     ttk.Entry(opt_frame, textvariable=v_title).pack(side="left", fill="x", expand=True)
 
-    # Row 5: Font & Linux system file picker toggles
+    # Row 6: Font & Linux system file picker toggles
     toggles_frame = ttk.Frame(card, style="Card.TFrame")
-    toggles_frame.grid(row=5, column=1, columnspan=2, sticky="w", pady=(2, 0))
+    toggles_frame.grid(row=6, column=1, columnspan=2, sticky="w", pady=(2, 0))
     ttk.Checkbutton(
         toggles_frame,
         text="Use Bundled Font (Roboto Condensed)",
@@ -1431,8 +1445,8 @@ def launch_gui() -> int:
 
     ttk.Button(
         act,
-        text="Clone Engine",
-        command=lambda: run_bg("Clone & Patch Engine", lambda: setup_recomp(cfg["recomp_dir"], log=ui_log)),
+        text="Download Engine",
+        command=lambda: run_bg("Download & Patch Engine", lambda: setup_recomp(cfg["recomp_dir"], log=ui_log)),
     ).pack(side="left", padx=(0, 6))
 
     ttk.Button(

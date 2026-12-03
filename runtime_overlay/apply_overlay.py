@@ -19,6 +19,11 @@ import shutil
 import sys
 
 OVERLAY_HOST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host")
+VERSION_HINT = (
+    " This usually means the selected ps2-native-recomp folder is a different version "
+    "than the pinned commit (998cbc1). Reset Engine Folder to the default path and click "
+    "Download Engine (or run `launcher.py --cli setup-recomp`) to fetch 998cbc1 automatically."
+)
 
 
 def read_text_preserve_eol(path: str) -> tuple[str, str]:
@@ -47,7 +52,7 @@ def patch_cmake(cmake_path: str) -> bool:
     )
     if not m:
         raise RuntimeError(
-            f"Could not find `add_executable(ps2run ... host/switch_file.cpp)` anchor in {cmake_path}"
+            f"Could not find `add_executable(ps2run ... host/switch_file.cpp)` anchor in {cmake_path}.{VERSION_HINT}"
         )
     new_text = text[: m.start()] + m.group(1) + " host/gihren_translation.cpp" + m.group(2) + text[m.end() :]
     write_text_preserve_eol(cmake_path, new_text, eol)
@@ -61,7 +66,7 @@ def patch_main_cpp(main_path: str) -> bool:
     if '#include "gihren_translation.hpp"' not in text:
         inc_anchor = '#include "switch_file.hpp"'
         if inc_anchor not in text:
-            raise RuntimeError(f'Could not find `{inc_anchor}` anchor in {main_path}')
+            raise RuntimeError(f"Could not find `{inc_anchor}` anchor in {main_path}.{VERSION_HINT}")
         text = text.replace(
             inc_anchor,
             inc_anchor + '\n#include "gihren_translation.hpp"',
@@ -72,7 +77,7 @@ def patch_main_cpp(main_path: str) -> bool:
     if "gihren::init(" not in text or "gihren::apply_boot_patches()" not in text:
         m = re.search(r"(^[ \t]*ps2::boot\s*\(\s*entry\s*,\s*args\s*\)\s*;[ \t]*$)", text, re.MULTILINE)
         if not m:
-            raise RuntimeError(f"Could not find `ps2::boot(entry, args);` anchor in {main_path}")
+            raise RuntimeError(f"Could not find `ps2::boot(entry, args);` anchor in {main_path}.{VERSION_HINT}")
         indent = re.match(r"^[ \t]*", m.group(1)).group(0)
         inject = (
             f"{m.group(1)}\n"
