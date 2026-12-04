@@ -22,7 +22,7 @@ powered by [`ps2-native-recomp`](https://github.com/exoteric33/ps2-native-recomp
   - `launch.sh` / `launch.bat` automatically install Pillow into a local `.venv/` on first launch if needed (or install manually via `pip install -r requirements.txt`, `python-pillow` / `tk` on Arch/CachyOS, `python3-pil` / `python3-tk` on Debian/Ubuntu)
 - Standard `ps2-native-recomp` build prerequisites:
   - **Linux:** `bash`, `git`, `cmake`, `ninja`, `clang`, `lld`, `curl`, and **SDL2** (`sdl2` on Arch/CachyOS, `libsdl2-dev` on Debian/Ubuntu); `wgpu-native` is downloaded automatically during setup
-  - **Windows:** Only **Python 3.10+** is needed upfront — **Build Port** automatically downloads `ps2-native-recomp`'s portable toolchain (`llvm-mingw`, CMake, Ninja, MinGit/`bash`, BusyBox via `scripts\portable.ps1`, no administrator rights required), `wgpu-native`, and `SDL2` (or uses existing `llvm-mingw` / CMake / Ninja / Git Bash on `PATH` if already installed)
+  - **Windows:** Only **Python 3.10+** is needed upfront (`launch.bat` automatically offers to install Python 3.12 via `winget` or open `python.org` if missing) — **Build Port** automatically downloads `ps2-native-recomp`'s portable toolchain (`llvm-mingw`, CMake, Ninja, MinGit/`bash`, BusyBox via `scripts\portable.ps1`, no administrator rights required), `wgpu-native`, and `SDL2` (or uses existing `llvm-mingw` / CMake / Ninja / Git Bash on `PATH` if already installed)
 
 ---
 
