@@ -101,6 +101,7 @@ python3 launcher.py --cli status
 ## Credits & Acknowledgments
 
 - **Gihren's Greed: Menace of Axis V PSP English Patch:** Created by **GihrensTranslator** (`https://pastebin.com/u/GihrensTranslator`) and contributors (**Copy X, Negi Springfield, Jason De Athenrye, D.Y, Hiya, Z.M, C.R, Jo.Hi, S.R, D.E, Ja.Ha**, plus **Zodberg**). The Unit, Weapon, Pilot, and Location name importer (`tools/psp_patch_import.py`) and optional external translation packs build directly on their years of translation work, alongside the community *Menace of Axis V* dialogue translation Google Doc/Sheet contributors.
+- **v8.1 PSP Native / Haman Karn Campaign Patch (`Gihren_English_v81_Final`):** **Pearly** (RetroGameTalk) — portions of the optional external English pack (`gihren-en-pack-v2.1.zip`) sourced exclusively from Pearly's `v8.1` release (notably Haman Karn's Axis campaign and additional `v8.1`-only text not in V8) are **MTL-assisted**, while core menus/names, Gihren/Revil/Blex/Jamitov routes, and community dialogue come from human translations.
 - **Recompiler & Runtime Engine:** [`ps2-native-recomp`](https://github.com/exoteric33/ps2-native-recomp) by **exoteric33**, built upon **ps2-web-recomp** by **Samir Nuri**.
 
 ---

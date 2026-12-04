@@ -63,3 +63,4 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **Gihren's Greed: Menace of Axis V PSP English Patch** — **GihrensTranslator** (`https://pastebin.com/u/GihrensTranslator`)
   - Contributors: Copy X, Negi Springfield, Jason De Athenrye, D.Y, Hiya, Z.M, C.R, Jo.Hi, S.R, D.E, Ja.Ha (and Zodberg)
 - **Menace of Axis V Community Dialogue Translation** (Google Doc & *Translating Gihren's Greed lines* Google Sheet contributors)
+- **v8.1 PSP English Patch (`Gihren_English_v81_Final`)** — **Pearly** (RetroGameTalk): MTL-assisted `v8.1` PSP patch used for Haman Karn / Axis campaign events and additional `v8.1`-only text in the optional external English pack
